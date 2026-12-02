@@ -128,7 +128,7 @@ Work on this project happens on two kinds of machine, and an agent must know whi
 - `.github/dependabot.yml`: weekly version-update PRs for Cargo dependencies and the workflows' actions (7-day cooldown, minor/patch grouped). Not covered: the `tool:` versions given to `taiki-e/install-action` and the `stable` toolchain. Actions are pinned by full commit SHA with a `# vX.Y.Z` comment; keep that form when editing workflows. Dependabot PRs get only Dependabot secrets, so `SONAR_TOKEN` must be one too or their SonarQube job fails.
 - Outside the repository (GitHub settings): CodeQL default setup (Rust + Actions, on pushes and weekly), Dependabot alerts and security updates.
 - `deny.toml`: cargo-deny config (Linux targets, license allow-list, crates.io only, no wildcards). Advisories are left to cargo-audit.
-- `.cargo/audit.toml` and `osv-scanner.toml`: cargo-audit and OSV-Scanner ignores, kept in sync with their reasons (currently RUSTSEC-2023-0071, `rsa` via `ssh-key`, and RUSTSEC-2026-0387, `crypto-bigint` 0.5 via `ssh-key`'s ECDSA curves, and RUSTSEC-2026-0620, `curve25519-dalek` 4.1.3's AVX-512 backend, nightly builds only; see `TODO.md` → Other).
+- `.cargo/audit.toml` and `osv-scanner.toml`: cargo-audit and OSV-Scanner ignores, kept in sync with their reasons (see `TODO.md` → Other). Currently: RUSTSEC-2023-0071 for `rsa` via `ssh-key`; RUSTSEC-2026-0387 for `crypto-bigint` 0.5 via `ssh-key`'s ECDSA curves; RUSTSEC-2026-0620 for `curve25519-dalek` 4.1.3's AVX-512 backend (nightly builds only).
 
 ## Common Development Commands
 
