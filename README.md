@@ -74,7 +74,13 @@ cargo install --locked sudo-agent
 `--locked` builds with the dependency versions this release was tested and
 checked with the dependency scanners. Or from a checkout:
 `cargo build --release --locked`.
-Building needs Rust 1.88 or newer.
+Building needs Rust 1.88 or newer. Build with a stable toolchain, not
+nightly: in nightly builds, on CPUs with AVX-512 IFMA, the
+`curve25519-dalek` version our dependencies use can compute Ed25519
+signatures wrongly ([RUSTSEC-2026-0620]; fixed in a version we can't use
+yet).
+
+[RUSTSEC-2026-0620]: https://rustsec.org/advisories/RUSTSEC-2026-0620
 
 ## Usage
 

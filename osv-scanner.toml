@@ -10,5 +10,5 @@ id = "RUSTSEC-2026-0387"
 reason = "crypto-bigint 0.5 timing variability (via ssh-key ECDSA curves); every ECDSA signature is gated on human approval. Waiting on ssh-key 0.7 + ssh-agent-lib update. Tracked in GHSA-rj9x-w6xp-x994."
 
 [[IgnoredVulns]]
-id = "GHSA-qwgh-2vcv-g2f7"
-reason = "block-buffer 0.10 cursor corrupted if a hash's compress callback panics and the caller catches the panic and reuses the hasher (via digest 0.10, the whole RustCrypto stack under ssh-key 0.6). Not reachable: the callbacks are RustCrypto's fixed SHA compression functions, which don't panic on any input, and nothing reuses a hasher after a panic. Fixed only in block-buffer 0.12.1; waiting on ssh-key 0.7 + ssh-agent-lib update. No RustSec ID yet (add it to .cargo/audit.toml when one exists)."
+id = "RUSTSEC-2026-0620"
+reason = "curve25519-dalek 4.1.3 AVX-512 backend arithmetic bug (via ssh-key -> ed25519-dalek 2). In 4.x that backend is used only in nightly builds on CPUs with avx512ifma + avx512vl; stable builds (CI, the documented cargo install) use the unaffected AVX2/serial backends, and the README says to build with stable Rust. Fixed in curve25519-dalek 5.1.0; waiting on ssh-key 0.7 + ssh-agent-lib update."
