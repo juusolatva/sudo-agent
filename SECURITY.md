@@ -124,8 +124,9 @@ prompts or signatures produced without a valid approval.
 
 Existing dependency exceptions are recorded in `.cargo/audit.toml` and
 `osv-scanner.toml`: RUSTSEC-2023-0071 and RUSTSEC-2026-0387 rely on human
-approval limiting signing-side-channel exposure; GHSA-qwgh-2vcv-g2f7 is
-accepted on the recorded absence of a reachable panic-and-reuse path.
+approval limiting signing-side-channel exposure; RUSTSEC-2026-0620 is
+accepted because the affected AVX-512 backend is used only in nightly
+builds, and the README says to build with stable Rust.
 These are narrow accepted risks, not proof of safety. New reachability,
 an effective attack despite approval, or changes weakening approval
 require reassessment. Ed25519 is the recommended key type.
