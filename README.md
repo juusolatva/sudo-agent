@@ -449,4 +449,4 @@ Planned, roughly in order:
 
 ## License
 
-MIT
+[MIT](LICENSE)
