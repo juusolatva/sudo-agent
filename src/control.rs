@@ -21,10 +21,11 @@ use ssh_agent_lib::proto::{
 use ssh_key::{HashAlg, PrivateKey, Signature};
 use tokio::net::UnixStream;
 
-use crate::agent::{Connection, SudoAgent, sanitize};
+use crate::agent::{Connection, SudoAgent};
 use crate::approve::{self, ApproveClients, Events, Reply};
 use crate::keys::{self, KeyEntry, TtlPolicy};
 use crate::server::{Gate, Sessions};
+use crate::text::sanitize;
 
 /// Sent by OpenSSH (≥ 8.9) on every agent connection it uses for a login or
 /// forwards to a server.
@@ -194,13 +195,46 @@ impl ControlConnection {
         Err(AgentError::Failure)
     }
 
-    fn refuse_key(&self, comment: &str, reason: &str) -> Result<(), AgentError> {
+    fn refuse_key<T>(&self, comment: &str, reason: &str) -> Result<T, AgentError> {
         log!(
             "Refused to add key {} from {}: {reason}",
             sanitize(comment),
             self.inner.peer()
         );
         Err(AgentError::Failure)
+    }
+
+    /// The lifetime `ssh-add -t` asked for, if any. Refuses the key on a
+    /// constraint other than `-t` and `-c`.
+    fn lifetime_of(
+        &self,
+        comment: &str,
+        constraints: &[KeyConstraint],
+    ) -> Result<Option<Duration>, AgentError> {
+        let mut lifetime = None;
+        for constraint in constraints {
+            match constraint {
+                // Should one come more than once, the shortest counts.
+                KeyConstraint::Lifetime(seconds) => {
+                    let asked = Duration::from_secs(u64::from(*seconds));
+                    lifetime = Some(lifetime.map_or(asked, |earlier: Duration| earlier.min(asked)));
+                }
+                KeyConstraint::Confirm => {}
+                KeyConstraint::Extension(Extension { name, .. })
+                    if name == RESTRICT_DESTINATION =>
+                {
+                    return self.refuse_key(
+                        comment,
+                        "destination restrictions (ssh-add -h) aren't supported",
+                    );
+                }
+                KeyConstraint::Extension(Extension { name, .. }) => {
+                    let reason = format!("unsupported constraint {}", sanitize(name));
+                    return self.refuse_key(comment, &reason);
+                }
+            }
+        }
+        Ok(lifetime)
     }
 
     /// Adds a key from `ssh-add`, with its TTL from the requested lifetime
@@ -218,29 +252,7 @@ impl ControlConnection {
                 return self.refuse_key(&comment, "certificates aren't supported");
             }
         };
-        let mut lifetime = None;
-        for constraint in constraints {
-            match constraint {
-                // Should one come more than once, the shortest counts.
-                KeyConstraint::Lifetime(seconds) => {
-                    let asked = Duration::from_secs(u64::from(*seconds));
-                    lifetime = Some(lifetime.map_or(asked, |earlier: Duration| earlier.min(asked)));
-                }
-                KeyConstraint::Confirm => {}
-                KeyConstraint::Extension(Extension { name, .. })
-                    if name == RESTRICT_DESTINATION =>
-                {
-                    return self.refuse_key(
-                        &comment,
-                        "destination restrictions (ssh-add -h) aren't supported",
-                    );
-                }
-                KeyConstraint::Extension(Extension { name, .. }) => {
-                    let reason = format!("unsupported constraint {}", sanitize(name));
-                    return self.refuse_key(&comment, &reason);
-                }
-            }
-        }
+        let lifetime = self.lifetime_of(&comment, constraints)?;
         let private_key = match PrivateKey::new(privkey, comment.clone()) {
             Ok(key) => key,
             Err(e) => return self.refuse_key(&comment, &format!("unusable key: {e}")),
@@ -260,20 +272,25 @@ impl ControlConnection {
             .agent()
             .add(KeyEntry::new(private_key, keys::now() + ttl));
         let action = if replaced { "Replaced" } else { "Added" };
-        let cap = match (capped, lifetime) {
-            (true, Some(asked)) => format!(
-                " (lifetime {} capped to {})",
-                keys::format_duration(asked),
-                keys::format_duration(ttl)
-            ),
-            _ => String::new(),
-        };
+        let cap = cap_note(capped.then_some(lifetime).flatten(), ttl);
         log!(
             "{action} key {description} from {}, usable for {}{cap}",
             self.inner.peer(),
             keys::format_duration(ttl)
         );
         Ok(())
+    }
+}
+
+/// The log note for a lifetime that was capped, or nothing.
+fn cap_note(asked: Option<Duration>, ttl: Duration) -> String {
+    match asked {
+        Some(asked) => format!(
+            " (lifetime {} capped to {})",
+            keys::format_duration(asked),
+            keys::format_duration(ttl)
+        ),
+        None => String::new(),
     }
 }
 
@@ -382,6 +399,20 @@ impl Session for ControlConnection {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn cap_note_names_both_durations_only_when_capped() {
+        let ttl = Duration::from_secs(8 * 3600);
+        assert_eq!(cap_note(None, ttl), "");
+        assert_eq!(
+            cap_note(Some(Duration::from_secs(86400)), ttl),
+            format!(
+                " (lifetime {} capped to {})",
+                keys::format_duration(Duration::from_secs(86400)),
+                keys::format_duration(ttl)
+            )
+        );
+    }
 
     #[test]
     fn only_the_same_user_and_not_ssh() {

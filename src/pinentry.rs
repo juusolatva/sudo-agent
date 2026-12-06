@@ -15,9 +15,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::agent::sanitize;
 use crate::keys;
 use crate::prompt::Prompter;
+use crate::text::sanitize;
 
 /// Assuan's limit on a line, newline included.
 const MAX_LINE: usize = 1000;
@@ -219,16 +219,20 @@ async fn stop(child: &mut Child) {
         // counts until reaped), its id can't be reused.
         group.is_some_and(|group| unsafe { libc::kill(group, signal) } == 0)
     };
+    let group_alive = || signal(0);
+    let before = |deadline| tokio::time::Instant::now() < deadline;
     signal(libc::SIGTERM);
     let deadline = tokio::time::Instant::now() + TERM_WAIT;
     let leader_gone = tokio::time::timeout_at(deadline, child.wait())
         .await
         .is_ok();
     // The leader exited: give the rest of its group the same time.
-    while leader_gone && signal(0) && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    if leader_gone {
+        while group_alive() && before(deadline) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
-    if signal(0) {
+    if group_alive() {
         signal(libc::SIGKILL);
     }
     if !leader_gone {
@@ -304,10 +308,20 @@ impl Session {
     }
 }
 
+/// `OK`, with or without a comment after it.
+fn is_ok(line: &str) -> bool {
+    line == "OK" || line.starts_with("OK ")
+}
+
+/// A comment (`#`) or a status line (`S`, with or without text).
+fn is_comment_or_status(line: &str) -> bool {
+    line.starts_with('#') || line == "S" || line.starts_with("S ")
+}
+
 /// One line from pinentry: a reply, or `None` for a comment or status line.
 /// Anything else (e.g. a curses pinentry drawing into the pipe) is an error.
 fn parse(line: &str) -> io::Result<Option<Reply>> {
-    if line == "OK" || line.starts_with("OK ") {
+    if is_ok(line) {
         return Ok(Some(Reply::Ok));
     }
     if let Some(rest) = line.strip_prefix("ERR ") {
@@ -316,7 +330,7 @@ fn parse(line: &str) -> io::Result<Option<Reply>> {
             return Ok(Some(Reply::Err(code, text.to_owned())));
         }
     }
-    if line.starts_with('#') || line == "S" || line.starts_with("S ") {
+    if is_comment_or_status(line) {
         return Ok(None);
     }
     Err(io::Error::new(

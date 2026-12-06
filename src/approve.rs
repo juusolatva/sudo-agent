@@ -36,9 +36,9 @@ use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::agent::sanitize;
 use crate::keys;
 use crate::prompt::Prompter;
+use crate::text::sanitize;
 
 /// Waits for the next event; the reply is an [`Event`] under the same name.
 pub const WAIT: &str = "approve-wait@sudo-agent.juusolatva.github.io";
