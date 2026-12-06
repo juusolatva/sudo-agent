@@ -11,7 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::agent::sanitize;
+use crate::text::sanitize;
 
 static STAMPED: OnceLock<bool> = OnceLock::new();
 

@@ -12,7 +12,7 @@ use ssh_agent_lib::proto::{Request, Response};
 use ssh_agent_lib::ssh_encoding::{Decode, Encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -135,24 +135,36 @@ async fn listen(
         match socket.accept().await {
             Ok((stream, _)) => {
                 starved = false;
-                let sessions = sessions.clone();
-                tokio::spawn(async move {
-                    let session = sessions.session(&stream);
-                    if let Err(e) = serve_connection(session, stream, limits).await {
-                        log!("Connection ended: {e}");
-                    }
-                    drop(slot);
-                });
+                tokio::spawn(serve_accepted(sessions.clone(), stream, limits, slot));
             }
             Err(e) if transient(&e) => {
-                if !starved {
-                    log!("Cannot accept connections for now ({e}); retrying");
-                    starved = true;
-                }
+                note_starved(&e, &mut starved);
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(e) => return Err(AgentError::IO(e)),
         }
+    }
+}
+
+/// Serves one accepted connection, holding its slot until it ends.
+async fn serve_accepted(
+    sessions: impl Sessions,
+    stream: UnixStream,
+    limits: Limits,
+    slot: OwnedSemaphorePermit,
+) {
+    let session = sessions.session(&stream);
+    if let Err(e) = serve_connection(session, stream, limits).await {
+        log!("Connection ended: {e}");
+    }
+    drop(slot);
+}
+
+/// Logs a passing `accept()` failure, once per run of them.
+fn note_starved(e: &io::Error, starved: &mut bool) {
+    if !*starved {
+        log!("Cannot accept connections for now ({e}); retrying");
+        *starved = true;
     }
 }
 
@@ -290,11 +302,11 @@ fn hung_up(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::testing::{ssh_login, sshsig, sudo_challenge};
     use crate::approve::{self, ApproveClients, Event, Reply};
     use crate::approver;
     use crate::keys::testing::entry;
     use crate::keys::{self, KeyEntry, TtlPolicy};
+    use crate::payload::testing::{ssh_login, sshsig, sudo_challenge};
     use crate::prompt::Prompter;
     use crate::prompt::testing::{ApprovesAfter, ScriptedPrompter};
     use crate::routing::Router;
@@ -335,6 +347,14 @@ mod tests {
         served: JoinHandle<Result<(), AgentError>>,
     }
 
+    /// What a test server starts with.
+    struct Setup {
+        keys: Vec<KeyEntry>,
+        router: Router,
+        approve: Arc<ApproveClients>,
+        ttl: TtlPolicy,
+    }
+
     impl Running {
         fn start(keys: Vec<KeyEntry>, prompter: Arc<dyn Prompter>) -> Self {
             Self::with_ttl(keys, prompter, LONG)
@@ -364,7 +384,13 @@ mod tests {
             let approve = Arc::new(ApproveClients::new(timeout));
             let mut backends = others;
             backends.push(("approve", Arc::clone(&approve) as Arc<dyn Prompter>));
-            Self::launch_in(dir, keys, Router::new(backends), approve, LONG)
+            let setup = Setup {
+                keys,
+                router: Router::new(backends),
+                approve,
+                ttl: LONG,
+            };
+            Self::launch_in(dir, setup)
         }
 
         fn launch(
@@ -373,16 +399,22 @@ mod tests {
             approve: Arc<ApproveClients>,
             ttl: TtlPolicy,
         ) -> Self {
-            Self::launch_in(tempfile::tempdir().unwrap(), keys, router, approve, ttl)
+            let setup = Setup {
+                keys,
+                router,
+                approve,
+                ttl,
+            };
+            Self::launch_in(tempfile::tempdir().unwrap(), setup)
         }
 
-        fn launch_in(
-            dir: tempfile::TempDir,
-            keys: Vec<KeyEntry>,
-            router: Router,
-            approve: Arc<ApproveClients>,
-            ttl: TtlPolicy,
-        ) -> Self {
+        fn launch_in(dir: tempfile::TempDir, setup: Setup) -> Self {
+            let Setup {
+                keys,
+                router,
+                approve,
+                ttl,
+            } = setup;
             let path = dir.path().join("agent.sock");
             let control_path = dir.path().join("control.sock");
             let (agent_listener, agent_file) = socket::bind(&path).unwrap();
@@ -1088,6 +1120,37 @@ mod tests {
 
     const MINUTE: Duration = Duration::from_secs(60);
 
+    /// The `Event::Pending` parts the tests check, with the message's shape
+    /// asserted.
+    fn shown_request(event: Event) -> (u64, Duration) {
+        let Event::Pending {
+            id,
+            closes_in,
+            message,
+        } = event
+        else {
+            unreachable!()
+        };
+        assert!(message.starts_with("Signature request\n"), "{message}");
+        assert!(message.contains("\n  from: pid "), "{message}");
+        assert!(message.contains("\n  key: SHA256:"), "{message}");
+        assert!(message.contains(" (laptop), "), "{message}");
+        (id, closes_in)
+    }
+
+    /// The client's next event is the withdrawal of request `id`, because
+    /// an approve client answered it.
+    async fn assert_withdrawn_by_client(client: &mut Client<UnixStream>, id: u64) {
+        let Event::Withdrawn { id: gone, reason } = next_event(client).await else {
+            panic!("not withdrawn");
+        };
+        assert_eq!(gone, id);
+        assert!(
+            reason.starts_with("answered by approve client pid "),
+            "{reason}"
+        );
+    }
+
     #[tokio::test]
     async fn approve_clients_answer_and_the_rest_are_withdrawn() {
         for approved in [true, false] {
@@ -1102,18 +1165,7 @@ mod tests {
             let (mut one, first) = one.await.unwrap();
             let (mut two, second) = two.await.unwrap();
             assert_eq!(pending_id(&first), pending_id(&second));
-            let Event::Pending {
-                id,
-                closes_in,
-                message,
-            } = first
-            else {
-                unreachable!()
-            };
-            assert!(message.starts_with("Signature request\n"), "{message}");
-            assert!(message.contains("\n  from: pid "), "{message}");
-            assert!(message.contains("\n  key: SHA256:"), "{message}");
-            assert!(message.contains(" (laptop), "), "{message}");
+            let (id, closes_in) = shown_request(first);
             assert!(closes_in > MINUTE - Duration::from_secs(5) && closes_in <= MINUTE);
 
             assert!(matches!(
@@ -1127,16 +1179,8 @@ mod tests {
             }
             // The popup and both clients are withdrawn.
             assert_eq!(popup.times_cancelled(), 1);
-            for client in [&mut one, &mut two] {
-                let Event::Withdrawn { id: gone, reason } = next_event(client).await else {
-                    panic!("not withdrawn");
-                };
-                assert_eq!(gone, id);
-                assert!(
-                    reason.starts_with("answered by approve client pid "),
-                    "{reason}"
-                );
-            }
+            assert_withdrawn_by_client(&mut one, id).await;
+            assert_withdrawn_by_client(&mut two, id).await;
             // Already answered.
             assert!(matches!(running.answer(id, true).await, Response::Failure));
         }

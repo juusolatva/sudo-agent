@@ -18,15 +18,19 @@ mod cli;
 mod control;
 mod keys;
 mod logging;
+mod payload;
+mod peer;
 mod pinentry;
 mod prompt;
+mod queue;
 mod routing;
 mod server;
 mod socket;
+mod text;
 
 use std::env;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,7 +39,7 @@ use ssh_agent_lib::error::AgentError;
 use ssh_key::HashAlg;
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::agent::{SudoAgent, sanitize};
+use crate::agent::SudoAgent;
 use crate::approve::ApproveClients;
 use crate::cli::{ApproveArgs, Run, ServeArgs};
 use crate::control::ControlAgent;
@@ -44,6 +48,7 @@ use crate::pinentry::Pinentry;
 use crate::prompt::{Prompter, TerminalPrompter};
 use crate::routing::Router;
 use crate::server::Listeners;
+use crate::text::sanitize;
 
 /// Drops keys as their TTL runs out, so expired key material doesn't linger
 /// in memory.
@@ -85,20 +90,19 @@ fn no_core_dumps() -> io::Result<()> {
     Ok(())
 }
 
-async fn run(args: ServeArgs) -> Result<(), AgentError> {
-    // Before any key is in memory.
-    no_core_dumps()
-        .map_err(|e| io::Error::new(e.kind(), format!("can't disable core dumps: {e}")))?;
-    let agent_path = socket::choose_path(
-        args.agent_socket,
-        env::var_os(socket::AGENT_SOCKET_ENV),
-        || socket::default_path("agent"),
-    )?;
-    let control_path = socket::choose_path(
-        args.control_socket,
-        env::var_os(socket::CONTROL_SOCKET_ENV),
-        || socket::default_path("control"),
-    )?;
+/// Where the agent and control sockets go: flag, then environment, then the
+/// default; they must differ.
+fn socket_paths(
+    agent: Option<PathBuf>,
+    control: Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf), AgentError> {
+    let agent_path = socket::choose_path(agent, env::var_os(socket::AGENT_SOCKET_ENV), || {
+        socket::default_path("agent")
+    })?;
+    let control_path =
+        socket::choose_path(control, env::var_os(socket::CONTROL_SOCKET_ENV), || {
+            socket::default_path("control")
+        })?;
     if socket::same_path(&agent_path, &control_path) {
         let message = format!(
             "the agent and control sockets must differ, both are {}",
@@ -106,20 +110,18 @@ async fn run(args: ServeArgs) -> Result<(), AgentError> {
         );
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message).into());
     }
-    // Bind before asking for passphrases, so a socket problem doesn't waste
-    // them. Every return from here on removes the socket files again (via
-    // the `SocketFile`s' drop), except being killed during passphrase entry;
-    // the next start cleans that up as stale sockets. Binding refuses while
-    // another agent answers on either path: one instance per user.
-    let (agent_listener, agent_file) = socket::bind(&agent_path)?;
-    let (control_listener, control_file) = socket::bind(&control_path)?;
+    Ok((agent_path, control_path))
+}
 
-    // Passphrases now and approvals later share the terminal, one prompt at a
-    // time.
-    let terminal = Arc::new(TerminalPrompter::new(args.approval_timeout));
+/// Loads the `--key` files, asking for passphrases at `terminal`. A key that
+/// is already loaded is skipped with a warning.
+async fn load_startup_keys(
+    args: &ServeArgs,
+    terminal: &TerminalPrompter,
+) -> Result<Vec<KeyEntry>, AgentError> {
     let mut loaded: Vec<KeyEntry> = Vec::new();
     for path in &args.keys {
-        let entry = keys::load(path, args.ttl, terminal.as_ref()).await?;
+        let entry = keys::load(path, args.ttl, terminal).await?;
         let public_key = entry.private_key.public_key();
         if loaded
             .iter()
@@ -136,14 +138,16 @@ async fn run(args: ServeArgs) -> Result<(), AgentError> {
         );
         loaded.push(entry);
     }
+    Ok(loaded)
+}
 
-    // Installed only now: during passphrase entry the terminal has echo off,
-    // and the default SIGINT action is the safer way out of that.
-    let shutdown = shutdown_signal({
-        let terminal = Arc::clone(&terminal);
-        move || terminal.interrupt()
-    })?;
-    let prompts = Arc::clone(&terminal);
+/// The approval router (terminal, pinentry unless `--no-pinentry`, and the
+/// `approve` clients) and the startup line describing it.
+fn approval_router(
+    args: &ServeArgs,
+    terminal: Arc<TerminalPrompter>,
+    approve: &Arc<ApproveClients>,
+) -> (Router, String) {
     let mut backends: Vec<(&'static str, Arc<dyn Prompter>)> = Vec::new();
     let popups = if args.no_pinentry {
         Popups::Off
@@ -156,23 +160,21 @@ async fn run(args: ServeArgs) -> Result<(), AgentError> {
         backends.push(("pinentry", Arc::new(pinentry)));
         popups
     };
-    let approvals_line = approvals_line(terminal.available(), popups);
+    let line = approvals_line(terminal.available(), popups);
     backends.insert(0, ("terminal", terminal));
-    // Clients attach over control.sock; available while one is.
-    let approve = Arc::new(ApproveClients::new(args.approval_timeout));
-    backends.push(("approve", Arc::clone(&approve) as Arc<dyn Prompter>));
-    let approvals = Router::new(backends);
+    backends.push(("approve", Arc::clone(approve) as Arc<dyn Prompter>));
+    (Router::new(backends), line)
+}
 
-    let store = Arc::new(Mutex::new(loaded));
-    spawn_expiry_reaper(Arc::clone(&store));
-
+/// The startup banner: where the sockets are and how requests are approved.
+fn log_banner(agent_path: &Path, control_path: &Path, approvals_line: &str, no_keys: bool) {
     log!("Agent listening on {}", agent_path.display());
     log!(
         "Control socket on {} (for ssh-add; never forward it)",
         control_path.display()
     );
     log!("{approvals_line}");
-    if args.keys.is_empty() {
+    if no_keys {
         log!(
             "No keys loaded yet; add one with: SSH_AUTH_SOCK='{}' ssh-add <key>",
             control_path.display()
@@ -181,6 +183,47 @@ async fn run(args: ServeArgs) -> Result<(), AgentError> {
     log!(
         "Forward it with: ssh -o ForwardAgent='{}' <host>",
         agent_path.display()
+    );
+}
+
+async fn run(args: ServeArgs) -> Result<(), AgentError> {
+    // Before any key is in memory.
+    no_core_dumps()
+        .map_err(|e| io::Error::new(e.kind(), format!("can't disable core dumps: {e}")))?;
+    let (agent_path, control_path) =
+        socket_paths(args.agent_socket.clone(), args.control_socket.clone())?;
+    // Bind before asking for passphrases, so a socket problem doesn't waste
+    // them. Every return from here on removes the socket files again (via
+    // the `SocketFile`s' drop), except being killed during passphrase entry;
+    // the next start cleans that up as stale sockets. Binding refuses while
+    // another agent answers on either path: one instance per user.
+    let (agent_listener, agent_file) = socket::bind(&agent_path)?;
+    let (control_listener, control_file) = socket::bind(&control_path)?;
+
+    // Passphrases now and approvals later share the terminal, one prompt at a
+    // time.
+    let terminal = Arc::new(TerminalPrompter::new(args.approval_timeout));
+    let loaded = load_startup_keys(&args, terminal.as_ref()).await?;
+
+    // Installed only now: during passphrase entry the terminal has echo off,
+    // and the default SIGINT action is the safer way out of that.
+    let shutdown = shutdown_signal({
+        let terminal = Arc::clone(&terminal);
+        move || terminal.interrupt()
+    })?;
+    let prompts = Arc::clone(&terminal);
+    // Clients attach over control.sock; available while one is.
+    let approve = Arc::new(ApproveClients::new(args.approval_timeout));
+    let (approvals, approvals_line) = approval_router(&args, terminal, &approve);
+
+    let store = Arc::new(Mutex::new(loaded));
+    spawn_expiry_reaper(Arc::clone(&store));
+
+    log_banner(
+        &agent_path,
+        &control_path,
+        &approvals_line,
+        args.keys.is_empty(),
     );
     let shutdown = async {
         let signal = shutdown.await;
@@ -352,6 +395,51 @@ fn main() -> ExitCode {
                 e => log!("sudo-agent: {e}"),
             }
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approvals_line_covers_terminal_and_popup_cases() {
+        let program = Path::new("pinentry-x");
+        let cases = [
+            (
+                true,
+                Popups::Program(program),
+                "Approvals: a pinentry-x popup, sudo-agent approve or this terminal, whichever answers first",
+            ),
+            (
+                false,
+                Popups::Program(program),
+                "Approvals: a pinentry-x popup or sudo-agent approve, whichever answers first (no terminal)",
+            ),
+            (
+                true,
+                Popups::NoDisplay,
+                "Approvals: sudo-agent approve or this terminal, whichever answers first (no pinentry popups: neither DISPLAY nor WAYLAND_DISPLAY is set)",
+            ),
+            (
+                false,
+                Popups::NoDisplay,
+                "Approvals: sudo-agent approve only (there's no terminal, and no pinentry popups: neither DISPLAY nor WAYLAND_DISPLAY is set); signature requests are refused while none is running",
+            ),
+            (
+                true,
+                Popups::Off,
+                "Approvals: sudo-agent approve or this terminal, whichever answers first (pinentry popups are off with --no-pinentry)",
+            ),
+            (
+                false,
+                Popups::Off,
+                "Approvals: sudo-agent approve only (there's no terminal, and pinentry popups are off with --no-pinentry); signature requests are refused while none is running",
+            ),
+        ];
+        for (terminal, popups, expected) in cases {
+            assert_eq!(approvals_line(terminal, popups), expected);
         }
     }
 }

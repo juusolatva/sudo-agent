@@ -171,16 +171,22 @@ enum Place {
 /// Why a directory (owned by `owner`, with `mode`) at `place` lets someone
 /// other than user `uid` or root replace the socket, if it does.
 fn unsafe_dir(place: Place, owner: u32, mode: u32, uid: u32) -> Option<&'static str> {
+    let ours = owner == uid;
     let writable_by_others = mode & 0o022 != 0;
     let sticky = mode & libc::S_ISVTX != 0;
+    let ours_or_root = ours || owner == 0;
+    let unsafe_above = writable_by_others && !sticky;
     match place {
-        Place::Socket if owner != uid => Some("is not owned by the current user"),
-        Place::Socket if writable_by_others => Some("is writable by other users"),
-        Place::Above if owner != uid && owner != 0 => Some("is owned by another user"),
-        Place::Above if writable_by_others && !sticky => {
-            Some("is writable by other users (and not sticky)")
-        }
-        _ => None,
+        Place::Socket => match (ours, writable_by_others) {
+            (false, _) => Some("is not owned by the current user"),
+            (true, true) => Some("is writable by other users"),
+            (true, false) => None,
+        },
+        Place::Above => match (ours_or_root, unsafe_above) {
+            (false, _) => Some("is owned by another user"),
+            (true, true) => Some("is writable by other users (and not sticky)"),
+            (true, false) => None,
+        },
     }
 }
 
@@ -347,10 +353,15 @@ mod tests {
         let env = |v: &str| Some(OsString::from(v));
         let choose = |flag, env| choose_path(flag, env, default).unwrap();
 
-        assert_eq!(choose(flag(), env("env.sock")), PathBuf::from("flag.sock"));
-        assert_eq!(choose(None, env("env.sock")), PathBuf::from("env.sock"));
-        assert_eq!(choose(None, None), PathBuf::from("default.sock"));
-        assert_eq!(choose(None, env("")), PathBuf::from("default.sock"));
+        let cases = [
+            (flag(), env("env.sock"), "flag.sock"),
+            (None, env("env.sock"), "env.sock"),
+            (None, None, "default.sock"),
+            (None, env(""), "default.sock"),
+        ];
+        for (flag, env, expected) in cases {
+            assert_eq!(choose(flag, env), PathBuf::from(expected));
+        }
         // The default (which creates a directory) isn't even computed when
         // a path was given.
         let unreachable = || -> io::Result<PathBuf> { panic!("default computed") };
@@ -398,20 +409,26 @@ mod tests {
     fn unsafe_directories_are_named() {
         let me = 1000;
         let ok = |place, owner, mode| unsafe_dir(place, owner, mode, me).is_none();
-        // The socket's own directory: ours, writable only by us.
-        assert!(ok(Place::Socket, me, 0o700));
-        assert!(ok(Place::Socket, me, 0o755));
-        assert!(!ok(Place::Socket, 0, 0o755));
-        assert!(!ok(Place::Socket, 1001, 0o700));
-        assert!(!ok(Place::Socket, me, 0o770));
-        assert!(!ok(Place::Socket, me, 0o1777));
-        // Those above: ours or root's, writable by others only if sticky.
-        assert!(ok(Place::Above, 0, 0o755));
-        assert!(ok(Place::Above, me, 0o700));
-        assert!(ok(Place::Above, 0, 0o1777)); // /tmp
-        assert!(!ok(Place::Above, 0, 0o777));
-        assert!(!ok(Place::Above, me, 0o775));
-        assert!(!ok(Place::Above, 1001, 0o755));
+        // (place, owner, mode, expected to be safe)
+        let cases = [
+            // The socket's own directory: ours, writable only by us.
+            (Place::Socket, me, 0o700, true),
+            (Place::Socket, me, 0o755, true),
+            (Place::Socket, 0, 0o755, false),
+            (Place::Socket, 1001, 0o700, false),
+            (Place::Socket, me, 0o770, false),
+            (Place::Socket, me, 0o1777, false),
+            // Those above: ours or root's, writable by others only if sticky.
+            (Place::Above, 0, 0o755, true),
+            (Place::Above, me, 0o700, true),
+            (Place::Above, 0, 0o1777, true), // /tmp
+            (Place::Above, 0, 0o777, false),
+            (Place::Above, me, 0o775, false),
+            (Place::Above, 1001, 0o755, false),
+        ];
+        for (place, owner, mode, safe) in cases {
+            assert_eq!(ok(place, owner, mode), safe, "{owner} {mode:o}");
+        }
     }
 
     #[test]
@@ -440,10 +457,8 @@ mod tests {
             );
             assert!(err.to_string().contains("shared"), "{err}");
             // bind refuses before touching anything.
-            assert_eq!(
-                bind(&path).err().unwrap().kind(),
-                ErrorKind::PermissionDenied
-            );
+            let refused = bind(&path).err().unwrap();
+            assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
             assert!(!path.exists());
         }
         // With the sticky bit, a private directory inside is fine.
@@ -461,13 +476,16 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&sub, &link).unwrap();
-        assert!(same_path(&sub.join("a.sock"), &link.join("a.sock")));
-        assert!(same_path(
-            &sub.join("a.sock"),
-            &sub.join(".").join("a.sock")
-        ));
-        assert!(!same_path(&sub.join("a.sock"), &sub.join("b.sock")));
-        assert!(same_path(Path::new("a.sock"), Path::new("./a.sock")));
+        let a = sub.join("a.sock");
+        let cases = [
+            (a.clone(), link.join("a.sock"), true),
+            (a.clone(), sub.join(".").join("a.sock"), true),
+            (a.clone(), sub.join("b.sock"), false),
+            (PathBuf::from("a.sock"), PathBuf::from("./a.sock"), true),
+        ];
+        for (x, y, same) in cases {
+            assert_eq!(same_path(&x, &y), same, "{} {}", x.display(), y.display());
+        }
     }
 
     #[test]

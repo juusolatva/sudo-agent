@@ -165,20 +165,21 @@ async fn decrypt(key: &PrivateKey, path: &Path, prompter: &dyn Prompter) -> io::
                 format!("no passphrase entered for {}", path.display()),
             ));
         }
-        match key.decrypt(passphrase.as_bytes()) {
+        let error = match key.decrypt(passphrase.as_bytes()) {
             Ok(key) => return Ok(key),
-            Err(ssh_key::Error::Crypto) if attempts_left > 1 => {
-                attempts_left -= 1;
-                eprintln!("Wrong passphrase, try again.");
-            }
-            Err(ssh_key::Error::Crypto) => {
-                return Err(io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    format!("wrong passphrase for {}", path.display()),
-                ));
-            }
-            Err(e) => return Err(key_error(path, e)),
+            Err(error) => error,
+        };
+        if !matches!(error, ssh_key::Error::Crypto) {
+            return Err(key_error(path, error));
         }
+        if attempts_left <= 1 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("wrong passphrase for {}", path.display()),
+            ));
+        }
+        attempts_left -= 1;
+        eprintln!("Wrong passphrase, try again.");
     }
 }
 

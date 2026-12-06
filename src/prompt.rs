@@ -215,33 +215,48 @@ fn wait_readable(
         // at least every second re-checks the deadline on the suspend-aware
         // clock, like the key TTL.
         let slice = (deadline - now).min(Duration::from_secs(1));
-        let mut pollfds = [fd, wake].map(|fd| libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        // SAFETY: `pollfds` is a valid array of its length, and both
-        // descriptors are open for as long as they are borrowed.
-        let rc = unsafe {
-            libc::poll(
-                pollfds.as_mut_ptr(),
-                pollfds.len() as libc::nfds_t,
-                // Rounded up: under a millisecond left would be a 0 ms poll,
-                // spinning until the deadline.
-                slice.as_micros().div_ceil(1000) as libc::c_int,
-            )
-        };
-        match rc {
-            0 => continue,
-            // Being withdrawn wins over an answer typed at the same moment.
-            1.. if pollfds[1].revents != 0 => return Ok(Err(NoAnswer::Cancelled)),
-            // Readable, or hung up/errored: either way the read will tell.
-            1.. => return Ok(Ok(())),
-            _ => {
-                let err = io::Error::last_os_error();
-                if err.kind() != ErrorKind::Interrupted {
-                    return Err(err);
-                }
+        if let Some(outcome) = poll_slice(fd, wake, slice)? {
+            return Ok(outcome);
+        }
+    }
+}
+
+/// One `poll` of `fd` and `wake` for at most `slice`. `None` means nothing
+/// happened (the slice ran out, or a signal interrupted it), so the caller
+/// re-checks its deadline.
+fn poll_slice(
+    fd: BorrowedFd<'_>,
+    wake: BorrowedFd<'_>,
+    slice: Duration,
+) -> io::Result<Option<Result<(), NoAnswer>>> {
+    let mut pollfds = [fd, wake].map(|fd| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: `pollfds` is a valid array of its length, and both
+    // descriptors are open for as long as they are borrowed.
+    let rc = unsafe {
+        libc::poll(
+            pollfds.as_mut_ptr(),
+            pollfds.len() as libc::nfds_t,
+            // Rounded up: under a millisecond left would be a 0 ms poll,
+            // spinning until the deadline.
+            slice.as_micros().div_ceil(1000) as libc::c_int,
+        )
+    };
+    match rc {
+        0 => Ok(None),
+        // Being withdrawn wins over an answer typed at the same moment.
+        1.. if pollfds[1].revents != 0 => Ok(Some(Err(NoAnswer::Cancelled))),
+        // Readable, or hung up/errored: either way the read will tell.
+        1.. => Ok(Some(Ok(()))),
+        _ => {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                Ok(None)
+            } else {
+                Err(err)
             }
         }
     }

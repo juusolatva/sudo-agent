@@ -22,10 +22,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::sanitize;
 use crate::approve::{self, Event, Reply};
 use crate::keys;
 use crate::prompt::Prompter;
+use crate::text::sanitize;
 
 /// The approval timeout for the client's terminal prompt: none, in effect.
 /// The agent withdraws a request (and with it the prompt) when it times out,
