@@ -5,6 +5,8 @@ on:
       - main
   pull_request:
     types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "43 6 * * 1"  # Weekly: catches breakage from a new stable Rust or runner image without a commit
 permissions:
   contents: read
 # A newer push to the same PR cancels the run it supersedes; runs on main
@@ -67,7 +69,7 @@ jobs:
       # PRs from forks get no secrets, so without SONAR_TOKEN the analysis
       # would fail the job; they skip the SonarQube steps but still run the
       # tests.
-      SONAR_ANALYSIS: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      SONAR_ANALYSIS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
