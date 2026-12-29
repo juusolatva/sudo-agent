@@ -3,7 +3,7 @@
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2023-0071"
-reason = "rsa Marvin Attack timing side channel (via ssh-key); every RSA signature is gated on human approval, whose latency swamps timing differences. Tracked in GHSA-wwj9-h88v-6483 and RustCrypto/RSA#626."
+reason = "rsa Marvin Attack timing side channel (via ssh-key); every RSA signature is gated on human approval, whose latency swamps timing differences. Fixed in rsa 0.10.0; waiting on ssh-key 0.7 + ssh-agent-lib update. Tracked in GHSA-wwj9-h88v-6483."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0387"
@@ -11,4 +11,4 @@ reason = "crypto-bigint 0.5 timing variability (via ssh-key ECDSA curves); every
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0620"
-reason = "curve25519-dalek 4.1.3 AVX-512 backend arithmetic bug (via ssh-key -> ed25519-dalek 2). In 4.x that backend is used only in nightly builds on CPUs with avx512ifma + avx512vl; stable builds (CI, the documented cargo install) use the unaffected AVX2/serial backends, and the README says to build with stable Rust. Fixed in curve25519-dalek 5.1.0; waiting on ssh-key 0.7 + ssh-agent-lib update."
+reason = "curve25519-dalek AVX-512 backend arithmetic bug (via ssh-key -> ed25519-dalek 2). Cargo.lock has 4.1.4, which backports the fix, but the advisory still lists only >= 5.1.0 as patched. Drop once it lists 4.1.4."

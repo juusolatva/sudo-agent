@@ -648,8 +648,8 @@ touches signing or prompting.
       restriction under "Someday", not a substitute for it.
 - [ ] **Drop the RUSTSEC-2023-0071 ignore** in `.cargo/audit.toml` and
       `osv-scanner.toml` (`rsa` timing side channel, pulled in by `ssh-key`'s
-      `crypto` feature) once a fixed `rsa` reaches `ssh-key` (tracking:
-      RustCrypto/RSA#626). Accepted 2026-10-18 because every RSA signature
+      `crypto` feature) with the `ssh-key` 0.7 upgrade below (fixed in `rsa`
+      0.10.0, released 2026-11-08). Accepted 2026-10-18 because every RSA signature
       waits for a human approval. Alternative if it lingers: build `ssh-key`
       without RSA (drops RSA keys). When it's fixed, also update our advisory
       GHSA-wwj9-h88v-6483 with the patched sudo-agent version.
@@ -666,11 +666,11 @@ touches signing or prompting.
       GHSA-wwj9-h88v-6483 reuses CVE-2023-49092. Don't request our own CVE:
       the flaw is upstream's.
 - [ ] **Drop the RUSTSEC-2026-0620 ignore** in `.cargo/audit.toml` and
-      `osv-scanner.toml` (`curve25519-dalek` 4.1.3: wrong results from the
-      AVX-512 backend, pulled in by `ed25519-dalek` 2 under `ssh-key` 0.6)
-      with the same `ssh-key` 0.7 upgrade (fixed in `curve25519-dalek` 5.1.0,
-      via `ed25519-dalek` 3), and the "build with stable" note in the README
-      with it. Accepted 2026-12-02 because 4.x uses that backend only in
+      `osv-scanner.toml` (`curve25519-dalek`: wrong results from the AVX-512
+      backend, pulled in by `ed25519-dalek` 2 under `ssh-key` 0.6) once the
+      advisory lists 4.1.4, which backports the fix and is in `Cargo.lock`
+      since 2026-12-29 (it listed only 5.1.0 then), and the "build with
+      stable" note in the README with it. Accepted 2026-12-02 because 4.x uses that backend only in
       nightly builds on CPUs with AVX-512 IFMA; stable builds aren't affected.
 
 ## Someday (only if bothered — not committed, fine to drop)
