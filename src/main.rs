@@ -25,6 +25,7 @@ mod prompt;
 mod queue;
 mod routing;
 mod server;
+mod slots;
 mod socket;
 mod text;
 

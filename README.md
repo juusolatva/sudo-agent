@@ -401,7 +401,10 @@ asking for a password.
   against `control.sock`, still only once you approve.
 - Connections are bounded: 64 on `agent.sock`, 32 on `control.sock`, with
   request frames limited to 256 KiB on both. `agent.sock` closes idle
-  connections after 60 seconds; `control.sock` may stay idle. Both allow
+  connections after 60 seconds, and when all 64 are taken, a new one
+  closes the one that has gone longest without a request being handled, so
+  a server holding connections open can't lock others out;
+  `control.sock` may stay idle. Both allow
   10 seconds to finish a frame body or write a reply, so a client that
   stops reading can't hold a connection slot indefinitely.
 - `control.sock` must never be forwarded, and the agent makes sure a

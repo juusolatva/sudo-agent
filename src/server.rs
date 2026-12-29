@@ -3,7 +3,6 @@
 
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
 use std::time::Duration;
 
 use ssh_agent_lib::agent::Session;
@@ -12,12 +11,12 @@ use ssh_agent_lib::proto::{Request, Response};
 use ssh_agent_lib::ssh_encoding::{Decode, Encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::agent::SudoAgent;
 use crate::control::ControlAgent;
+use crate::slots::{Slot, Slots};
 
 /// Makes the session for each connection a socket accepts (our own trait
 /// rather than `ssh-agent-lib`'s `Agent`, whose sessions can't be asked
@@ -61,8 +60,12 @@ pub struct Listeners {
 /// daemon's memory or descriptors.
 #[derive(Clone, Copy)]
 struct Limits {
-    /// Connections served at once; the next one waits in the listen backlog.
+    /// Connections served at once.
     connections: usize,
+    /// Whether a connection past that closes the one longest without a
+    /// request being handled, so silent clients can't keep others out;
+    /// otherwise it waits for one to end.
+    evict: bool,
     /// Largest request frame (OpenSSH's own agent limit); a bigger length
     /// ends the connection before anything is buffered.
     frame: u32,
@@ -84,6 +87,7 @@ struct Limits {
 /// `agent.sock` is reachable by forwarding, so it gets tight limits.
 const AGENT_LIMITS: Limits = Limits {
     connections: 64,
+    evict: true,
     frame: 256 * 1024,
     idle: Some(Duration::from_secs(60)),
     body: Duration::from_secs(10),
@@ -92,10 +96,12 @@ const AGENT_LIMITS: Limits = Limits {
 };
 
 /// `control.sock` only takes our own uid (see `control.rs`); a client may
-/// idle, but not hold unlimited descriptors.
+/// idle (`ssh-add` waiting for a passphrase), so none is closed for another,
+/// but not hold unlimited descriptors.
 const CONTROL_LIMITS: Limits = Limits {
     idle: None,
     connections: 32,
+    evict: false,
     reserve: true,
     ..AGENT_LIMITS
 };
@@ -125,16 +131,13 @@ async fn listen(
     sessions: impl Sessions,
     limits: Limits,
 ) -> Result<(), AgentError> {
-    let slots = Arc::new(Semaphore::new(limits.connections));
+    let mut slots = Slots::new(limits.connections, limits.evict);
     let mut starved = false;
     loop {
-        let slot = Arc::clone(&slots)
-            .acquire_owned()
-            .await
-            .expect("the semaphore is never closed");
         match socket.accept().await {
             Ok((stream, _)) => {
                 starved = false;
+                let slot = slots.take().await;
                 tokio::spawn(serve_accepted(sessions.clone(), stream, limits, slot));
             }
             Err(e) if transient(&e) => {
@@ -146,18 +149,24 @@ async fn listen(
     }
 }
 
-/// Serves one accepted connection, holding its slot until it ends.
+/// Serves one accepted connection, holding its slot until it ends or has to
+/// make room for another.
 async fn serve_accepted(
     sessions: impl Sessions,
     stream: UnixStream,
     limits: Limits,
-    slot: OwnedSemaphorePermit,
+    mut slot: Slot,
 ) {
     let session = sessions.session(&stream);
-    if let Err(e) = serve_connection(session, stream, limits).await {
-        log!("Connection ended: {e}");
+    let evicted = slot.evicted();
+    tokio::select! {
+        result = serve_connection(session, stream, limits, &mut slot) => {
+            if let Err(e) = result {
+                log!("Connection ended: {e}");
+            }
+        }
+        () = evicted.cancelled() => {}
     }
-    drop(slot);
 }
 
 /// Logs a passing `accept()` failure, once per run of them.
@@ -250,11 +259,15 @@ async fn serve_connection(
     mut session: impl Session + Gate,
     mut stream: UnixStream,
     limits: Limits,
+    slot: &mut Slot,
 ) -> Result<(), AgentError> {
     while !session.closing() {
         let Some(body) = read_frame(&mut stream, &limits).await? else {
             break;
         };
+        if !slot.begin_request() {
+            break;
+        }
         let admitted = body.first().is_none_or(|&kind| session.admit(kind));
         let response = if admitted {
             let request = Request::decode(&mut body.as_slice())?;
@@ -267,6 +280,7 @@ async fn serve_connection(
             Response::Failure
         };
         drop(body);
+        slot.end_request();
         let mut frame = Vec::new();
         let length = response
             .encoded_len()
@@ -1506,6 +1520,7 @@ mod tests {
 
     const SMALL: Limits = Limits {
         connections: 2,
+        evict: false,
         frame: 1024,
         idle: Some(Duration::from_millis(200)),
         body: Duration::from_millis(200),
@@ -1601,7 +1616,10 @@ mod tests {
         );
         let (mut client, server) = UnixStream::pair().unwrap();
         let session = agent.session(&server);
-        let serving = tokio::spawn(serve_connection(session, server, AGENT_LIMITS));
+        let mut slot = Slots::new(1, false).take().await;
+        let serving = tokio::spawn(async move {
+            serve_connection(session, server, AGENT_LIMITS, &mut slot).await
+        });
         let mut body = Vec::new();
         Request::SignRequest(sign_request(&public))
             .encode(&mut body)
@@ -1640,6 +1658,74 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(listed.len(), 1);
+    }
+
+    /// `AGENT_LIMITS`, whose deadlines are too long to be what frees a slot
+    /// within a test.
+    #[tokio::test]
+    async fn silent_and_stalled_connections_make_room_for_a_client() {
+        let (_dir, path) = limited(AGENT_LIMITS);
+        let mut held = Vec::new();
+        for i in 0..AGENT_LIMITS.connections {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            // Half stay silent, half stop in the middle of a frame.
+            if i % 2 == 1 {
+                stream.write_all(&[0, 0, 0, 9, 11]).await.unwrap();
+            }
+            held.push(stream);
+        }
+        // Both stay connected, so each needs a slot of its own.
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let mut client = Client::new(UnixStream::connect(&path).await.unwrap());
+            let listed = within(client.request_identities()).await.unwrap();
+            assert_eq!(listed.len(), 1);
+            clients.push(client);
+        }
+        // Only the two longest waiting went.
+        assert!(closed(&mut held[0]).await);
+        assert!(closed(&mut held[1]).await);
+        let mut byte = [0u8; 1];
+        let third = timeout(Duration::from_millis(100), held[2].read(&mut byte)).await;
+        assert!(third.is_err(), "{third:?}");
+    }
+
+    #[tokio::test]
+    async fn unread_replies_make_room_for_a_client() {
+        let (_dir, path) = limited_with(AGENT_LIMITS, &"k".repeat(100 * 1024));
+        let mut stalled = Vec::new();
+        for _ in 0..AGENT_LIMITS.connections {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            stream
+                .write_all(&[0, 0, 0, 1, 11].repeat(20))
+                .await
+                .unwrap();
+            stalled.push(stream);
+        }
+        let mut client = Client::new(UnixStream::connect(&path).await.unwrap());
+        let listed = within(client.request_identities()).await.unwrap();
+        assert_eq!(listed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_flood_does_not_end_a_request_waiting_for_approval() {
+        let key = entry("laptop", MINUTE);
+        let public = public(&key);
+        let prompter = Arc::new(ApprovesAfter::new(Duration::from_millis(500)));
+        let running = Running::start(vec![key], prompter.clone());
+        let signing = running.sign_in_background(&public);
+        within(prompter.until_asked(1)).await;
+
+        let mut flood = Vec::new();
+        for _ in 0..2 * AGENT_LIMITS.connections {
+            flood.push(within(UnixStream::connect(&running.path)).await.unwrap());
+        }
+        let response = within(signing).await.unwrap();
+        assert!(
+            matches!(response, Response::SignResponse(_)),
+            "{response:?}"
+        );
+        assert_eq!(prompter.times_cancelled(), 0);
     }
 
     #[tokio::test]
