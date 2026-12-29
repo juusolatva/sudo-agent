@@ -67,9 +67,10 @@ jobs:
     timeout-minutes: 30
     env:
       # PRs from forks get no secrets, so without SONAR_TOKEN the analysis
-      # would fail the job; they skip the SonarQube steps but still run the
-      # tests.
-      SONAR_ANALYSIS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      # would fail the job. Dependabot's PRs don't get the token on purpose:
+      # this job builds and runs the crates they update, before review. Both
+      # skip the SonarQube steps but still run the tests.
+      SONAR_ANALYSIS: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
