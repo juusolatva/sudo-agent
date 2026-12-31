@@ -26,7 +26,7 @@ this agent to sign a challenge. The agent signs only if:
 
 ## How it works
 
-```
+```text
 your machine                                       server
 ────────────                                       ──────
 ssh-add ─► control.sock ─┐                         sudo
@@ -143,7 +143,7 @@ Or load keys at startup, with the passphrase asked in the agent's terminal:
 ### Options
 
 | Option | Default | |
-|--------|---------|-|
+| ------ | ------- | --- |
 | `--key <PATH>` | none | OpenSSH private key to load at startup; repeatable |
 | `--ttl <DURATION>` | `15m` | TTL for `--key` keys and for `ssh-add` without `-t` (`90s`, `15m`, `8h`) |
 | `--max-ttl <DURATION>` | `8h` | Longest TTL a key may have: a longer `--ttl` is an error, a longer `ssh-add -t` is cut down |
@@ -197,11 +197,13 @@ journalctl --user -u sudo-agent    # its log
 - It runs `~/.cargo/bin/sudo-agent serve`, where `cargo install` puts it.
   For another path or other options, `systemctl --user edit sudo-agent`
   and replace the command (the empty `ExecStart=` clears the old one):
-  ```
+
+  ```ini
   [Service]
   ExecStart=
   ExecStart=/usr/local/bin/sudo-agent serve --ttl 30m
   ```
+
 - The sockets are the usual ones, so add keys with `ssh-add` and forward
   `agent.sock` as shown here. The service has no terminal: approvals come
   as [popups](#approval-popups) and through [`sudo-agent
@@ -217,6 +219,7 @@ journalctl --user -u sudo-agent    # its log
   e.g. a bare window manager, it never starts by itself and may get no
   popups. Run this from the session's startup instead of enabling it, or use
   `setsid -f` below:
+
   ```sh
   systemctl --user import-environment DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
   systemctl --user start sudo-agent
@@ -263,7 +266,7 @@ agent runs [as a service](#running-in-the-background), which has no
 terminal of its own, or when you're logged in to the machine over SSH and
 can't see its desktop:
 
-```
+```console
 $ sudo-agent approve
 2026-10-21 03:54:09 Waiting for approval requests from /run/user/1000/sudo-agent/control.sock; Ctrl-C quits
 Signature request
@@ -310,7 +313,7 @@ ssh -o ForwardAgent=/run/user/1000/sudo-agent/agent.sock server
 Or set it per host in `~/.ssh/config`. `ForwardAgent` doesn't expand
 `${XDG_RUNTIME_DIR}`, so use the literal path:
 
-```
+```sshconfig
 Host server
     ForwardAgent /run/user/1000/sudo-agent/agent.sock
 ```
@@ -320,7 +323,7 @@ Host server
 
 Then `sudo` on the server makes the approval prompt appear on your machine:
 
-```
+```text
 Signature request
   signing: a sudo challenge for user alice
   key: SHA256:… (laptop), 12m30s left
@@ -369,12 +372,15 @@ Keep a root shell open while you change any of this.
    `/etc/security/authorized_keys`. If the file is user-writable, anyone
    who gets your account can add a key and become root.
 3. Let `sudo` keep the agent socket (`visudo`):
-   ```
+
+   ```text
    Defaults env_keep += "SSH_AUTH_SOCK"
    ```
+
 4. Put the module in front of the password stack in `/etc/pam.d/sudo`, as
    `sufficient` so a refusal falls back to the password:
-   ```
+
+   ```text
    auth sufficient pam_ssh_agent_auth.so file=/etc/security/authorized_keys
    ```
 
