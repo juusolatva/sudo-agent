@@ -9,6 +9,7 @@ in `docs/manual-e2e.md`. `CLAUDE.md` imports this file.
 ## Project Overview
 
 `sudo-agent` is a lightweight, PAM-aware SSH agent daemon written in Rust for time-bound, human-approved `sudo` authentication. Instead of relying on static keys trusted indefinitely or re-typing passwords on every elevation, `sudo` challenges an SSH key held by this agent (via `pam_ssh_agent_auth`). The agent only signs authentication challenges if:
+
 1. The key has not exceeded its configured Time-To-Live (TTL).
 2. The user explicitly approves the signature request.
 

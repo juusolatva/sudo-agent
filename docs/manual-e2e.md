@@ -7,7 +7,7 @@ applies it.
 
 ## Topology
 
-```
+```text
 laptop (agent host)                             server (sudo host)
 ───────────────────                             ──────────────────
 sudo-agent --key ~/.ssh/id_ed25519              sudo
@@ -105,7 +105,7 @@ each one with `sudo -k` so a cached sudo timestamp can't skip authentication.
 every `sudo` authenticates anyway.)
 
 | # | Action | Expected on laptop | Expected on server |
-|---|--------|--------------------|--------------------|
+| --- | ------ | ------------------ | ------------------ |
 | 1 | `sudo -k; sudo -v`, answer **y** | Prompt starts `Signature request`, then `signing: a sudo challenge for user <you>`, `key: SHA256:… (<comment>), <time> left` and `from: pid …: ssh … <server>`; then `Approved (terminal) signature request …` (since the 2026-11 audit fixes the challenge must be well formed for that key, with nothing after it, so this also checks the module sends exactly that) | Succeeds with **no password prompt** |
 | 2 | `sudo -k; sudo -v`, answer **n** (or Enter) | `Refused signature request …: denied (terminal)` | Falls back to the password prompt (or fails if there's no fallback) |
 | 3 | Restart the agent with `--ttl 1m` (no need to reconnect: the forwarded channel reconnects to the socket path for every request), wait > 1 min, then `sudo -k; sudo -v` | `Key expired and was removed: …`, **no** prompt | `ssh-add -l` shows no identities; sudo falls back to the password |
